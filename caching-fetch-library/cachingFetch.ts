@@ -1,13 +1,20 @@
+import { useState, useEffect } from 'react';
+
 // You may edit this file, add new files to support this file,
 // and/or add new dependencies to the project as you see fit.
 // However, you must not change the surface API presented from this file,
 // and you should not need to change any other files in the project to complete the challenge
 
-type UseCachingFetch = (url: string) => {
+type RequestState = {
   isLoading: boolean;
   data: unknown;
   error: Error | null;
 };
+type UseCachingFetch = (url: string) => RequestState;
+
+const pendingRequests = new Map<string, Promise<unknown>>();
+let cache = new Map<string, unknown>();
+let cachesCleared = 0;
 
 /**
  * 1. Implement a caching fetch hook. The hook should return an object with the following properties:
@@ -27,13 +34,107 @@ type UseCachingFetch = (url: string) => {
  * 4. This file passes a type-check.
  *
  */
+
+const getData = async (url: string) => {
+  if (cache.has(url)) {
+    // return false to avoid calling setCachedData. The data is set to the cache on mount
+    return false;
+  }
+
+  if (pendingRequests.has(url)) {
+    return pendingRequests.get(url);
+  }
+
+  const cachesAtRequestTime = cachesCleared;
+
+  const request = (async () => {
+    const request = await fetch(url);
+
+    if (!request.ok) {
+      throw new Error(
+        `error fetching data for ${url} with status ${request.status}`,
+      );
+    }
+
+    const data = await request.json();
+
+    // make sure the cache wasn't cleared while request was pending
+    if (cachesCleared === cachesAtRequestTime) {
+      cache.set(url, data);
+    }
+
+    return data;
+  })();
+
+  pendingRequests.set(url, request);
+
+  return request.finally(() => {
+    if (cachesCleared === cachesAtRequestTime) {
+      pendingRequests.delete(url);
+    }
+  });
+};
+
 export const useCachingFetch: UseCachingFetch = (url) => {
+  const [cachedData, setCachedData] = useState<RequestState & { url: string }>({
+    url,
+    isLoading: !cache.has(url),
+    data: cache.get(url) ?? null,
+    error: null,
+  });
+
+  if (url !== cachedData.url) {
+    setCachedData({
+      url,
+      isLoading: !cache.has(url),
+      data: cache.get(url) ?? null,
+      error: null,
+    });
+  }
+
+  useEffect(() => {
+    let active = true;
+
+    getData(url)
+      .then((res) => {
+        if (!active) return;
+
+        if (res === false) {
+          // cache hit: only update if this render missed the data
+          const newCache = {
+            url,
+            isLoading: false,
+            error: null,
+            data: cache.get(url),
+          };
+          setCachedData((prev) => (prev.isLoading ? newCache : prev));
+
+          return;
+        }
+
+        // use the value the request returned, in case the cache was wiped since
+        setCachedData({ url, isLoading: false, error: null, data: res });
+      })
+      .catch((error) => {
+        if (!active) return;
+
+        setCachedData({
+          url,
+          isLoading: false,
+          data: null,
+          error,
+        });
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [url]);
+
   return {
-    data: null,
-    isLoading: false,
-    error: new Error(
-      'UseCachingFetch has not been implemented, please read the instructions in DevTask.md',
-    ),
+    isLoading: cachedData.isLoading,
+    data: cachedData.data,
+    error: cachedData.error,
   };
 };
 
@@ -52,9 +153,7 @@ export const useCachingFetch: UseCachingFetch = (url) => {
  *
  */
 export const preloadCachingFetch = async (url: string): Promise<void> => {
-  throw new Error(
-    'preloadCachingFetch has not been implemented, please read the instructions in DevTask.md',
-  );
+  await getData(url);
 };
 
 /**
@@ -73,8 +172,33 @@ export const preloadCachingFetch = async (url: string): Promise<void> => {
  * 4. This file passes a type-check.
  *
  */
-export const serializeCache = (): string => '';
 
-export const initializeCache = (serializedCache: string): void => {};
+// Characters that could end the framework's inline <script> or its '...' string.
+const UNSAFE_IN_INLINE_SCRIPT = /[%\\'"<>\u2028\u2029]/g;
 
-export const wipeCache = (): void => {};
+// encodeURIComponent leaves ' as is, so encode it by hand
+const percentEncode = (char: string) =>
+  char === "'" ? '%27' : encodeURIComponent(char);
+
+export const serializeCache = (): string =>
+  JSON.stringify(Array.from(cache.entries())).replace(
+    UNSAFE_IN_INLINE_SCRIPT,
+    percentEncode,
+  );
+
+export const initializeCache = (serializedCache: string): void => {
+  try {
+    cache = new Map(JSON.parse(decodeURIComponent(serializedCache)));
+  } catch (error) {
+    console.warn(
+      'Could not initialize the cache from server data; fetching instead.',
+      error,
+    );
+  }
+};
+
+export const wipeCache = (): void => {
+  cache.clear();
+  pendingRequests.clear();
+  cachesCleared++;
+};
